@@ -1,0 +1,1243 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+import '../models/amana_models.dart';
+
+class AmanaDb {
+  AmanaDb._();
+  static final AmanaDb instance = AmanaDb._();
+  static Database? _db;
+
+  Future<Database> get database async {
+    if (_db != null) return _db!;
+    final dbDir = await getDatabasesPath();
+    final path = p.join(dbDir, 'amana_business_manager.db');
+    _db = await openDatabase(
+      path,
+      version: 1,
+      onCreate: _onCreate,
+    );
+    return _db!;
+  }
+
+  String _now() => DateTime.now().toIso8601String();
+  String _todayPrefix() => DateTime.now().toIso8601String().substring(0, 10);
+
+  Future<void> _onCreate(Database db, int version) async {
+    await db.execute('''
+      CREATE TABLE staff_users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        pin_hash TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE products (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sku TEXT NOT NULL,
+        name TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        stock_qty REAL NOT NULL DEFAULT 0,
+        wac_cost REAL NOT NULL DEFAULT 0,
+        sell_price REAL NOT NULL DEFAULT 0,
+        reorder_level REAL NOT NULL DEFAULT 5,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE customers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        phone TEXT,
+        address TEXT,
+        balance_due REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE suppliers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        phone TEXT,
+        address TEXT,
+        balance_owed REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE sales (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receipt_no TEXT NOT NULL,
+        customer_id INTEGER,
+        customer_name TEXT,
+        staff_id INTEGER,
+        staff_name TEXT,
+        payment_method TEXT NOT NULL,
+        subtotal REAL NOT NULL,
+        discount REAL NOT NULL DEFAULT 0,
+        total REAL NOT NULL,
+        amount_paid REAL NOT NULL,
+        balance_added REAL NOT NULL DEFAULT 0,
+        total_cost REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'completed',
+        refunded_by TEXT,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE sale_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sale_id INTEGER NOT NULL,
+        product_id INTEGER NOT NULL,
+        product_name TEXT NOT NULL,
+        qty REAL NOT NULL,
+        unit_price REAL NOT NULL,
+        unit_cost REAL NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE debt_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        customer_id INTEGER NOT NULL,
+        customer_name TEXT NOT NULL,
+        amount REAL NOT NULL,
+        method TEXT NOT NULL,
+        note TEXT,
+        staff_name TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE purchase_orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        po_number TEXT NOT NULL,
+        supplier_id INTEGER NOT NULL,
+        supplier_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        total_amount REAL NOT NULL,
+        amount_paid REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        received_at TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE purchase_order_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        po_id INTEGER NOT NULL,
+        product_id INTEGER NOT NULL,
+        product_name TEXT NOT NULL,
+        qty REAL NOT NULL,
+        unit_cost REAL NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE expenses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL,
+        description TEXT NOT NULL,
+        amount REAL NOT NULL,
+        staff_name TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        actor_name TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        details TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE sync_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        synced INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+
+    final now = _now();
+    await db.insert('staff_users', {
+      'name': 'Babban Admin',
+      'role': 'admin',
+      'pin_hash': AmanaMath.hashPin('1234'),
+      'active': 1,
+      'created_at': now,
+    });
+    await db.insert('app_settings', {'key': 'shop_name', 'value': 'AMANA BUSINESS MANAGER'});
+    await db.insert('app_settings', {'key': 'shop_phone', 'value': '0800-000-0000'});
+    await db.insert('app_settings', {'key': 'shop_address', 'value': 'Kasuwar Sabon Gari'});
+    await db.insert('app_settings', {'key': 'sync_url', 'value': ''});
+  }
+
+  Future<void> _logAndQueue(
+    DatabaseExecutor txn, {
+    required String actorName,
+    required String actorRole,
+    required String action,
+    required String details,
+    required String entityType,
+    required String entityId,
+    required String operation,
+    required Map<String, dynamic> payload,
+  }) async {
+    final now = _now();
+    await txn.insert('audit_logs', {
+      'actor_name': actorName,
+      'actor_role': actorRole,
+      'action': action,
+      'details': details,
+      'created_at': now,
+    });
+    await txn.insert('sync_outbox', {
+      'entity_type': entityType,
+      'entity_id': entityId,
+      'operation': operation,
+      'payload_json': jsonEncode(payload),
+      'synced': 0,
+      'created_at': now,
+    });
+  }
+
+  // --- SETTINGS ---
+  Future<Map<String, String>> getShopSettings() async {
+    final db = await database;
+    final rows = await db.query('app_settings');
+    return {for (final r in rows) r['key'] as String: r['value'] as String};
+  }
+
+  Future<void> saveShopSettings(Map<String, String> values, StaffUser actor) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      for (final entry in values.entries) {
+        await txn.insert(
+          'app_settings',
+          {'key': entry.key, 'value': entry.value},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'UPDATE_SETTINGS',
+        details: 'An sabunta bayanan shago/sync',
+        entityType: 'settings',
+        entityId: 'shop',
+        operation: 'UPSERT',
+        payload: values,
+      );
+    });
+  }
+
+  // --- STAFF & AUTH ---
+  Future<StaffUser?> authenticatePin(String pin) async {
+    final db = await database;
+    final hash = AmanaMath.hashPin(pin);
+    final rows = await db.query(
+      'staff_users',
+      where: 'pin_hash = ? AND active = 1',
+      whereArgs: [hash],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return StaffUser.fromMap(rows.first);
+  }
+
+  Future<StaffUser?> verifyAdminPin(String pin) async {
+    final db = await database;
+    final hash = AmanaMath.hashPin(pin);
+    final rows = await db.query(
+      'staff_users',
+      where: 'pin_hash = ? AND role = ? AND active = 1',
+      whereArgs: [hash, 'admin'],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return StaffUser.fromMap(rows.first);
+  }
+
+  Future<List<StaffUser>> getStaff() async {
+    final db = await database;
+    final rows = await db.query('staff_users', orderBy: 'id ASC');
+    return rows.map(StaffUser.fromMap).toList();
+  }
+
+  Future<void> addStaff({
+    required String name,
+    required StaffRole role,
+    required String pin,
+    required StaffUser actor,
+  }) async {
+    final db = await database;
+    final pinHash = AmanaMath.hashPin(pin);
+    final existing = await db.query(
+      'staff_users',
+      where: 'pin_hash = ? AND active = 1',
+      whereArgs: [pinHash],
+    );
+    if (existing.isNotEmpty) {
+      throw Exception('Wannan PIN ɗin yana hannun wani ma\'aikaci. Zaɓi wani daban.');
+    }
+    await db.transaction((txn) async {
+      final now = _now();
+      final id = await txn.insert('staff_users', {
+        'name': name.trim(),
+        'role': role.name,
+        'pin_hash': pinHash,
+        'active': 1,
+        'created_at': now,
+      });
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'ADD_STAFF',
+        details: 'An ƙara ma\'aikaci: $name (${role.label})',
+        entityType: 'staff',
+        entityId: '$id',
+        operation: 'INSERT',
+        payload: {'id': id, 'name': name, 'role': role.name},
+      );
+    });
+  }
+
+  Future<void> updateStaffPin({
+    required int staffId,
+    required String newPin,
+    required StaffUser actor,
+  }) async {
+    final db = await database;
+    final pinHash = AmanaMath.hashPin(newPin);
+    await db.transaction((txn) async {
+      await txn.update(
+        'staff_users',
+        {'pin_hash': pinHash},
+        where: 'id = ?',
+        whereArgs: [staffId],
+      );
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'CHANGE_PIN',
+        details: 'An sauya PIN na ma\'aikaci #$staffId',
+        entityType: 'staff',
+        entityId: '$staffId',
+        operation: 'UPDATE_PIN',
+        payload: {'id': staffId},
+      );
+    });
+  }
+
+  Future<void> toggleStaffActive(int staffId, bool active, StaffUser actor) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.update(
+        'staff_users',
+        {'active': active ? 1 : 0},
+        where: 'id = ?',
+        whereArgs: [staffId],
+      );
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'TOGGLE_STAFF',
+        details: 'An ${active ? "kunna" : "kashe"} ma\'aikaci #$staffId',
+        entityType: 'staff',
+        entityId: '$staffId',
+        operation: 'UPDATE',
+        payload: {'id': staffId, 'active': active},
+      );
+    });
+  }
+
+  // --- PRODUCTS & WAC ---
+  Future<List<Product>> getProducts({String query = ''}) async {
+    final db = await database;
+    final q = query.trim();
+    final rows = q.isEmpty
+        ? await db.query('products', orderBy: 'name ASC')
+        : await db.query(
+            'products',
+            where: 'name LIKE ? OR sku LIKE ?',
+            whereArgs: ['%$q%', '%$q%'],
+            orderBy: 'name ASC',
+          );
+    return rows.map(Product.fromMap).toList();
+  }
+
+  Future<void> saveProduct(Product product, StaffUser actor) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final now = _now();
+      if (product.id == null) {
+        final id = await txn.insert('products', {
+          'sku': product.sku,
+          'name': product.name,
+          'unit': product.unit,
+          'stock_qty': product.stockQty,
+          'wac_cost': product.wacCost,
+          'sell_price': product.sellPrice,
+          'reorder_level': product.reorderLevel,
+          'updated_at': now,
+        });
+        await _logAndQueue(
+          txn,
+          actorName: actor.name,
+          actorRole: actor.role.label,
+          action: 'ADD_PRODUCT',
+          details: 'Sabon kaya: ${product.name} (${product.stockQty} ${product.unit})',
+          entityType: 'product',
+          entityId: '$id',
+          operation: 'INSERT',
+          payload: product.toMap()..['id'] = id,
+        );
+      } else {
+        await txn.update(
+          'products',
+          {
+            'sku': product.sku,
+            'name': product.name,
+            'unit': product.unit,
+            'sell_price': product.sellPrice,
+            'reorder_level': product.reorderLevel,
+            'updated_at': now,
+          },
+          where: 'id = ?',
+          whereArgs: [product.id],
+        );
+        await _logAndQueue(
+          txn,
+          actorName: actor.name,
+          actorRole: actor.role.label,
+          action: 'EDIT_PRODUCT',
+          details: 'An gyara farashin/bayanin ${product.name}',
+          entityType: 'product',
+          entityId: '${product.id}',
+          operation: 'UPDATE',
+          payload: product.toMap(),
+        );
+      }
+    });
+  }
+
+  Future<void> receiveStock({
+    required int productId,
+    required double addedQty,
+    required double purchasePrice,
+    double? newSellPrice,
+    required StaffUser actor,
+  }) async {
+    if (addedQty <= 0) throw Exception('Adadin kaya dole ya fi 0');
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('products', where: 'id = ?', whereArgs: [productId]);
+      if (rows.isEmpty) throw Exception('Ba a sami kayan ba');
+      final pObj = Product.fromMap(rows.first);
+      final newWac = AmanaMath.computeWac(
+        currentQty: pObj.stockQty,
+        currentWac: pObj.wacCost,
+        addedQty: addedQty,
+        unitCost: purchasePrice,
+      );
+      final newQty = pObj.stockQty + addedQty;
+      await txn.update(
+        'products',
+        {
+          'stock_qty': newQty,
+          'wac_cost': newWac,
+          if (newSellPrice != null && newSellPrice > 0) 'sell_price': newSellPrice,
+          'updated_at': _now(),
+        },
+        where: 'id = ?',
+        whereArgs: [productId],
+      );
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'RECEIVE_STOCK',
+        details:
+            'An karɓi $addedQty ${pObj.unit} na ${pObj.name} @ $purchasePrice. Sabon WAC: ${newWac.toStringAsFixed(2)}',
+        entityType: 'product',
+        entityId: '$productId',
+        operation: 'STOCK_RECEIVE',
+        payload: {
+          'product_id': productId,
+          'added_qty': addedQty,
+          'purchase_price': purchasePrice,
+          'new_wac': newWac,
+          'new_qty': newQty,
+        },
+      );
+    });
+  }
+
+  // --- CUSTOMERS & DEBT LEDGER ---
+  Future<List<Customer>> getCustomers({String query = ''}) async {
+    final db = await database;
+    final q = query.trim();
+    final rows = q.isEmpty
+        ? await db.query('customers', orderBy: 'balance_due DESC, name ASC')
+        : await db.query(
+            'customers',
+            where: 'name LIKE ? OR phone LIKE ?',
+            whereArgs: ['%$q%', '%$q%'],
+            orderBy: 'balance_due DESC, name ASC',
+          );
+    return rows.map(Customer.fromMap).toList();
+  }
+
+  Future<int> saveCustomer(Customer customer, StaffUser actor) async {
+    final db = await database;
+    int savedId = customer.id ?? 0;
+    await db.transaction((txn) async {
+      final now = _now();
+      if (customer.id == null) {
+        savedId = await txn.insert('customers', {
+          'name': customer.name.trim(),
+          'phone': customer.phone.trim(),
+          'address': customer.address.trim(),
+          'balance_due': customer.balanceDue,
+          'created_at': now,
+        });
+        await _logAndQueue(
+          txn,
+          actorName: actor.name,
+          actorRole: actor.role.label,
+          action: 'ADD_CUSTOMER',
+          details: 'Sabon kwastoma: ${customer.name} (${customer.phone})',
+          entityType: 'customer',
+          entityId: '$savedId',
+          operation: 'INSERT',
+          payload: customer.toMap()..['id'] = savedId,
+        );
+      } else {
+        await txn.update(
+          'customers',
+          {
+            'name': customer.name.trim(),
+            'phone': customer.phone.trim(),
+            'address': customer.address.trim(),
+          },
+          where: 'id = ?',
+          whereArgs: [customer.id],
+        );
+      }
+    });
+    return savedId;
+  }
+
+  Future<void> recordDebtPayment({
+    required int customerId,
+    required double amount,
+    required String method,
+    required String note,
+    required StaffUser actor,
+  }) async {
+    if (amount <= 0) throw Exception('Kuɗin biyan bashi dole su fi 0');
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('customers', where: 'id = ?', whereArgs: [customerId]);
+      if (rows.isEmpty) throw Exception('Ba a sami kwastoma ba');
+      final cust = Customer.fromMap(rows.first);
+      final newBalance = (cust.balanceDue - amount) < 0 ? 0.0 : (cust.balanceDue - amount);
+      await txn.update(
+        'customers',
+        {'balance_due': newBalance},
+        where: 'id = ?',
+        whereArgs: [customerId],
+      );
+      final payId = await txn.insert('debt_payments', {
+        'customer_id': customerId,
+        'customer_name': cust.name,
+        'amount': amount,
+        'method': method,
+        'note': note,
+        'staff_name': actor.name,
+        'created_at': _now(),
+      });
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'DEBT_PAYMENT',
+        details: '${cust.name} ya biya bashi: $amount ($method). Ragowa: $newBalance',
+        entityType: 'debt_payment',
+        entityId: '$payId',
+        operation: 'INSERT',
+        payload: {
+          'customer_id': customerId,
+          'amount': amount,
+          'method': method,
+          'new_balance': newBalance,
+        },
+      );
+    });
+  }
+
+  Future<List<DebtPaymentRecord>> getDebtPayments({int? customerId}) async {
+    final db = await database;
+    final rows = customerId == null
+        ? await db.query('debt_payments', orderBy: 'id DESC', limit: 100)
+        : await db.query('debt_payments',
+            where: 'customer_id = ?', whereArgs: [customerId], orderBy: 'id DESC');
+    return rows.map(DebtPaymentRecord.fromMap).toList();
+  }
+
+  // --- SUPPLIERS & PURCHASE ORDERS ---
+  Future<List<Supplier>> getSuppliers() async {
+    final db = await database;
+    final rows = await db.query('suppliers', orderBy: 'name ASC');
+    return rows.map(Supplier.fromMap).toList();
+  }
+
+  Future<int> saveSupplier(Supplier supplier, StaffUser actor) async {
+    final db = await database;
+    int id = supplier.id ?? 0;
+    await db.transaction((txn) async {
+      if (supplier.id == null) {
+        id = await txn.insert('suppliers', {
+          'name': supplier.name.trim(),
+          'phone': supplier.phone.trim(),
+          'address': supplier.address.trim(),
+          'balance_owed': supplier.balanceOwed,
+          'created_at': _now(),
+        });
+        await _logAndQueue(
+          txn,
+          actorName: actor.name,
+          actorRole: actor.role.label,
+          action: 'ADD_SUPPLIER',
+          details: 'Sabon Supplier: ${supplier.name}',
+          entityType: 'supplier',
+          entityId: '$id',
+          operation: 'INSERT',
+          payload: supplier.toMap()..['id'] = id,
+        );
+      } else {
+        await txn.update(
+          'suppliers',
+          {
+            'name': supplier.name.trim(),
+            'phone': supplier.phone.trim(),
+            'address': supplier.address.trim(),
+          },
+          where: 'id = ?',
+          whereArgs: [supplier.id],
+        );
+      }
+    });
+    return id;
+  }
+
+  Future<void> paySupplier({
+    required int supplierId,
+    required double amount,
+    required StaffUser actor,
+  }) async {
+    if (amount <= 0) throw Exception('Kuɗin dole su fi 0');
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('suppliers', where: 'id = ?', whereArgs: [supplierId]);
+      if (rows.isEmpty) throw Exception('Ba a sami supplier ba');
+      final sup = Supplier.fromMap(rows.first);
+      final next = (sup.balanceOwed - amount) < 0 ? 0.0 : (sup.balanceOwed - amount);
+      await txn.update('suppliers', {'balance_owed': next},
+          where: 'id = ?', whereArgs: [supplierId]);
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'PAY_SUPPLIER',
+        details: 'An biya Supplier ${sup.name} kuɗi: $amount. Ragowa: $next',
+        entityType: 'supplier',
+        entityId: '$supplierId',
+        operation: 'PAYMENT',
+        payload: {'supplier_id': supplierId, 'amount': amount, 'new_balance': next},
+      );
+    });
+  }
+
+  Future<List<PurchaseOrderRecord>> getPurchaseOrders() async {
+    final db = await database;
+    final rows = await db.query('purchase_orders', orderBy: 'id DESC', limit: 100);
+    return rows.map(PurchaseOrderRecord.fromMap).toList();
+  }
+
+  Future<void> createPurchaseOrder({
+    required Supplier supplier,
+    required List<CartLine> items,
+    required double amountPaid,
+    required bool receiveNow,
+    required StaffUser actor,
+  }) async {
+    if (items.isEmpty) throw Exception('Saka aƙalla kaya guda ɗaya a PO');
+    final db = await database;
+    await db.transaction((txn) async {
+      final now = _now();
+      final totalAmount = items.fold<double>(0, (sum, l) => sum + (l.qty * l.unitCost));
+      final poNumber = 'PO-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}';
+      final poId = await txn.insert('purchase_orders', {
+        'po_number': poNumber,
+        'supplier_id': supplier.id,
+        'supplier_name': supplier.name,
+        'status': receiveNow ? 'received' : 'pending',
+        'total_amount': totalAmount,
+        'amount_paid': amountPaid,
+        'created_at': now,
+        'received_at': receiveNow ? now : null,
+      });
+
+      for (final item in items) {
+        await txn.insert('purchase_order_items', {
+          'po_id': poId,
+          'product_id': item.product.id,
+          'product_name': item.product.name,
+          'qty': item.qty,
+          'unit_cost': item.unitCost,
+        });
+      }
+
+      if (receiveNow) {
+        await _applyPoReceiptTxn(txn, poId, supplier.id!, totalAmount, amountPaid, actor);
+      } else {
+        await _logAndQueue(
+          txn,
+          actorName: actor.name,
+          actorRole: actor.role.label,
+          action: 'CREATE_PO',
+          details: 'An buɗe $poNumber na ${supplier.name} (Jimilla: $totalAmount)',
+          entityType: 'purchase_order',
+          entityId: '$poId',
+          operation: 'INSERT',
+          payload: {'po_number': poNumber, 'total': totalAmount},
+        );
+      }
+    });
+  }
+
+  Future<void> receivePurchaseOrder(int poId, StaffUser actor) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('purchase_orders', where: 'id = ?', whereArgs: [poId]);
+      if (rows.isEmpty) throw Exception('Ba a sami PO ba');
+      final po = PurchaseOrderRecord.fromMap(rows.first);
+      if (po.status == 'received') throw Exception('An riga an karɓi wannan PO ɗin');
+      await txn.update(
+        'purchase_orders',
+        {'status': 'received', 'received_at': _now()},
+        where: 'id = ?',
+        whereArgs: [poId],
+      );
+      await _applyPoReceiptTxn(
+        txn,
+        poId,
+        po.supplierId,
+        po.totalAmount,
+        po.amountPaid,
+        actor,
+      );
+    });
+  }
+
+  Future<void> _applyPoReceiptTxn(
+    Transaction txn,
+    int poId,
+    int supplierId,
+    double totalAmount,
+    double amountPaid,
+    StaffUser actor,
+  ) async {
+    final itemRows =
+        await txn.query('purchase_order_items', where: 'po_id = ?', whereArgs: [poId]);
+    for (final row in itemRows) {
+      final prodId = row['product_id'] as int;
+      final qty = (row['qty'] as num).toDouble();
+      final cost = (row['unit_cost'] as num).toDouble();
+      final pRows = await txn.query('products', where: 'id = ?', whereArgs: [prodId]);
+      if (pRows.isNotEmpty) {
+        final prod = Product.fromMap(pRows.first);
+        final newWac = AmanaMath.computeWac(
+          currentQty: prod.stockQty,
+          currentWac: prod.wacCost,
+          addedQty: qty,
+          unitCost: cost,
+        );
+        await txn.update(
+          'products',
+          {
+            'stock_qty': prod.stockQty + qty,
+            'wac_cost': newWac,
+            'updated_at': _now(),
+          },
+          where: 'id = ?',
+          whereArgs: [prodId],
+        );
+      }
+    }
+    final owedAdded = totalAmount - amountPaid;
+    if (owedAdded > 0) {
+      await txn.rawUpdate(
+        'UPDATE suppliers SET balance_owed = balance_owed + ? WHERE id = ?',
+        [owedAdded, supplierId],
+      );
+    }
+    await _logAndQueue(
+      txn,
+      actorName: actor.name,
+      actorRole: actor.role.label,
+      action: 'RECEIVE_PO',
+      details: 'An karɓi PO #$poId. Jimilla: $totalAmount, Biya: $amountPaid',
+      entityType: 'purchase_order',
+      entityId: '$poId',
+      operation: 'RECEIVE',
+      payload: {'po_id': poId, 'total': totalAmount, 'paid': amountPaid},
+    );
+  }
+
+  // --- POS CHECKOUT & ADMIN REFUND ---
+  Future<({SaleRecord sale, List<SaleItemRecord> items})> checkoutSale({
+    required List<CartLine> cart,
+    required double discount,
+    required double amountPaid,
+    required String paymentMethod,
+    Customer? customer,
+    required StaffUser actor,
+  }) async {
+    if (cart.isEmpty) throw Exception('Kwandon sayarwa babu komai');
+    final db = await database;
+    late SaleRecord createdSale;
+    final createdItems = <SaleItemRecord>[];
+
+    await db.transaction((txn) async {
+      final now = _now();
+      double subtotal = 0;
+      double totalCost = 0;
+
+      for (final line in cart) {
+        final pRows =
+            await txn.query('products', where: 'id = ?', whereArgs: [line.product.id]);
+        if (pRows.isEmpty) {
+          throw Exception('Ba a sami ${line.product.name} ba');
+        }
+        final latestProd = Product.fromMap(pRows.first);
+        if (latestProd.stockQty < line.qty) {
+          throw Exception(
+              'Kayan "${latestProd.name}" sun gaza! Akwai ${latestProd.stockQty} kawai.');
+        }
+        subtotal += line.qty * line.unitPrice;
+        totalCost += line.qty * latestProd.wacCost;
+      }
+
+      final total = (subtotal - discount) < 0 ? 0.0 : (subtotal - discount);
+      final paid = amountPaid > total ? total : amountPaid;
+      final balanceAdded = (total - paid) > 0.001 ? (total - paid) : 0.0;
+
+      if (balanceAdded > 0 && customer == null) {
+        throw Exception('Dole ne a zaɓi Kwastoma idan akwai ragowar bashi!');
+      }
+
+      final receiptNo =
+          'AMN-${DateTime.now().millisecondsSinceEpoch.toString().substring(6)}';
+      final saleId = await txn.insert('sales', {
+        'receipt_no': receiptNo,
+        'customer_id': customer?.id,
+        'customer_name': customer?.name ?? 'Walk-in',
+        'staff_id': actor.id,
+        'staff_name': actor.name,
+        'payment_method': paymentMethod,
+        'subtotal': subtotal,
+        'discount': discount,
+        'total': total,
+        'amount_paid': paid,
+        'balance_added': balanceAdded,
+        'total_cost': totalCost,
+        'status': 'completed',
+        'refunded_by': null,
+        'created_at': now,
+      });
+
+      for (final line in cart) {
+        final pRows =
+            await txn.query('products', where: 'id = ?', whereArgs: [line.product.id]);
+        final latestProd = Product.fromMap(pRows.first);
+        await txn.update(
+          'products',
+          {
+            'stock_qty': latestProd.stockQty - line.qty,
+            'updated_at': now,
+          },
+          where: 'id = ?',
+          whereArgs: [latestProd.id],
+        );
+        final itemMap = {
+          'sale_id': saleId,
+          'product_id': latestProd.id!,
+          'product_name': latestProd.name,
+          'qty': line.qty,
+          'unit_price': line.unitPrice,
+          'unit_cost': latestProd.wacCost,
+        };
+        final itemId = await txn.insert('sale_items', itemMap);
+        createdItems.add(SaleItemRecord.fromMap({...itemMap, 'id': itemId}));
+      }
+
+      if (balanceAdded > 0 && customer?.id != null) {
+        await txn.rawUpdate(
+          'UPDATE customers SET balance_due = balance_due + ? WHERE id = ?',
+          [balanceAdded, customer!.id],
+        );
+      }
+
+      createdSale = SaleRecord(
+        id: saleId,
+        receiptNo: receiptNo,
+        customerId: customer?.id,
+        customerName: customer?.name ?? 'Walk-in',
+        staffId: actor.id,
+        staffName: actor.name,
+        paymentMethod: paymentMethod,
+        subtotal: subtotal,
+        discount: discount,
+        total: total,
+        amountPaid: paid,
+        balanceAdded: balanceAdded,
+        totalCost: totalCost,
+        status: 'completed',
+        createdAt: now,
+      );
+
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'SALE',
+        details:
+            'Ciniki $receiptNo: Jimilla $total, Biya $paid, Bashi $balanceAdded',
+        entityType: 'sale',
+        entityId: '$saleId',
+        operation: 'INSERT',
+        payload: {'receipt_no': receiptNo, 'total': total, 'paid': paid, 'debt': balanceAdded},
+      );
+    });
+
+    return (sale: createdSale, items: createdItems);
+  }
+
+  Future<List<SaleRecord>> getSales({int limit = 100}) async {
+    final db = await database;
+    final rows = await db.query('sales', orderBy: 'id DESC', limit: limit);
+    return rows.map(SaleRecord.fromMap).toList();
+  }
+
+  Future<List<SaleItemRecord>> getSaleItems(int saleId) async {
+    final db = await database;
+    final rows =
+        await db.query('sale_items', where: 'sale_id = ?', whereArgs: [saleId]);
+    return rows.map(SaleItemRecord.fromMap).toList();
+  }
+
+  Future<void> refundSale({
+    required int saleId,
+    required StaffUser adminApprover,
+  }) async {
+    if (adminApprover.role != StaffRole.admin) {
+      throw Exception('Admin kaɗai zai iya amincewa da Refund/Soke ciniki!');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('sales', where: 'id = ?', whereArgs: [saleId]);
+      if (rows.isEmpty) throw Exception('Ba a sami cinikin ba');
+      final sale = SaleRecord.fromMap(rows.first);
+      if (sale.status == 'refunded') {
+        throw Exception('An riga an mayar da wannan cinikin (Refunded)');
+      }
+
+      final items =
+          await txn.query('sale_items', where: 'sale_id = ?', whereArgs: [saleId]);
+      for (final row in items) {
+        final prodId = row['product_id'] as int;
+        final qty = (row['qty'] as num).toDouble();
+        await txn.rawUpdate(
+          'UPDATE products SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?',
+          [qty, _now(), prodId],
+        );
+      }
+
+      if (sale.balanceAdded > 0 && sale.customerId != null) {
+        final cRows =
+            await txn.query('customers', where: 'id = ?', whereArgs: [sale.customerId]);
+        if (cRows.isNotEmpty) {
+          final currentDue = (cRows.first['balance_due'] as num).toDouble();
+          final nextDue = (currentDue - sale.balanceAdded) < 0
+              ? 0.0
+              : (currentDue - sale.balanceAdded);
+          await txn.update(
+            'customers',
+            {'balance_due': nextDue},
+            where: 'id = ?',
+            whereArgs: [sale.customerId],
+          );
+        }
+      }
+
+      await txn.update(
+        'sales',
+        {'status': 'refunded', 'refunded_by': adminApprover.name},
+        where: 'id = ?',
+        whereArgs: [saleId],
+      );
+
+      await _logAndQueue(
+        txn,
+        actorName: adminApprover.name,
+        actorRole: adminApprover.role.label,
+        action: 'REFUND_SALE',
+        details: 'Admin ya soke/mayar da ciniki ${sale.receiptNo} (${sale.total})',
+        entityType: 'sale',
+        entityId: '$saleId',
+        operation: 'REFUND',
+        payload: {'sale_id': saleId, 'receipt_no': sale.receiptNo},
+      );
+    });
+  }
+
+  // --- EXPENSES ---
+  Future<List<ExpenseRecord>> getExpenses() async {
+    final db = await database;
+    final rows = await db.query('expenses', orderBy: 'id DESC', limit: 100);
+    return rows.map(ExpenseRecord.fromMap).toList();
+  }
+
+  Future<void> addExpense({
+    required String category,
+    required String description,
+    required double amount,
+    required StaffUser actor,
+  }) async {
+    if (amount <= 0) throw Exception('Kuɗin kashewa dole su fi 0');
+    final db = await database;
+    await db.transaction((txn) async {
+      final id = await txn.insert('expenses', {
+        'category': category,
+        'description': description.trim(),
+        'amount': amount,
+        'staff_name': actor.name,
+        'created_at': _now(),
+      });
+      await _logAndQueue(
+        txn,
+        actorName: actor.name,
+        actorRole: actor.role.label,
+        action: 'ADD_EXPENSE',
+        details: 'Kashe kuɗi ($category): $amount - $description',
+        entityType: 'expense',
+        entityId: '$id',
+        operation: 'INSERT',
+        payload: {'category': category, 'amount': amount, 'description': description},
+      );
+    });
+  }
+
+  // --- DASHBOARD, AUDIT & SYNC OUTBOX ---
+  Future<DashboardSummary> getDashboardSummary() async {
+    final db = await database;
+    final today = '$_todayPrefix%';
+    final salesRow = await db.rawQuery('''
+      SELECT COALESCE(SUM(total), 0) AS s, COALESCE(SUM(total_cost), 0) AS c
+      FROM sales
+      WHERE status = 'completed' AND created_at LIKE ?
+    ''', [today]);
+    final expRow = await db.rawQuery('''
+      SELECT COALESCE(SUM(amount), 0) AS e FROM expenses WHERE created_at LIKE ?
+    ''', [today]);
+    final recRow = await db.rawQuery(
+        'SELECT COALESCE(SUM(balance_due), 0) AS r FROM customers');
+    final payRow = await db.rawQuery(
+        'SELECT COALESCE(SUM(balance_owed), 0) AS p FROM suppliers');
+    final lowRow = await db.rawQuery(
+        'SELECT COUNT(*) AS cnt FROM products WHERE stock_qty <= reorder_level');
+    final syncRow = await db.rawQuery(
+        'SELECT COUNT(*) AS cnt FROM sync_outbox WHERE synced = 0');
+
+    final todaySales = (salesRow.first['s'] as num).toDouble();
+    final todayCost = (salesRow.first['c'] as num).toDouble();
+
+    return DashboardSummary(
+      todaySales: todaySales,
+      todayProfit: todaySales - todayCost,
+      todayExpenses: (expRow.first['e'] as num).toDouble(),
+      totalReceivables: (recRow.first['r'] as num).toDouble(),
+      totalPayables: (payRow.first['p'] as num).toDouble(),
+      lowStockCount: (lowRow.first['cnt'] as num).toInt(),
+      pendingSyncCount: (syncRow.first['cnt'] as num).toInt(),
+    );
+  }
+
+  Future<List<AuditLogRecord>> getAuditLogs() async {
+    final db = await database;
+    final rows = await db.query('audit_logs', orderBy: 'id DESC', limit: 150);
+    return rows.map(AuditLogRecord.fromMap).toList();
+  }
+
+  Future<List<SyncOutboxRecord>> getOutbox({bool onlyPending = false}) async {
+    final db = await database;
+    final rows = onlyPending
+        ? await db.query('sync_outbox', where: 'synced = 0', orderBy: 'id ASC')
+        : await db.query('sync_outbox', orderBy: 'id DESC', limit: 100);
+    return rows.map(SyncOutboxRecord.fromMap).toList();
+  }
+
+  Future<int> runCloudSync(StaffUser actor) async {
+    final db = await database;
+    final settings = await getShopSettings();
+    final syncUrl = (settings['sync_url'] ?? '').trim();
+    final pending = await getOutbox(onlyPending: true);
+    if (pending.isEmpty) return 0;
+
+    if (syncUrl.isEmpty) {
+      throw Exception(
+          'Ba a saka Sync Server URL ba. Za ka iya ajiye Backup JSON ko ka saka URL.');
+    }
+
+    final client = HttpClient();
+    try {
+      final request = await client.postUrl(Uri.parse(syncUrl));
+      request.headers.contentType = ContentType.json;
+      request.write(jsonEncode({
+        'exported_at': _now(),
+        'shop_name': settings['shop_name'] ?? 'AMANA',
+        'events': pending
+            .map((e) => {
+                  'id': e.id,
+                  'entity_type': e.entityType,
+                  'entity_id': e.entityId,
+                  'operation': e.operation,
+                  'payload': jsonDecode(e.payloadJson),
+                  'created_at': e.createdAt,
+                })
+            .toList(),
+      }));
+      final response = await request.close();
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception('Server ya dawo da kuskure: HTTP ${response.statusCode}');
+      }
+      await db.transaction((txn) async {
+        for (final item in pending) {
+          await txn.update('sync_outbox', {'synced': 1},
+              where: 'id = ?', whereArgs: [item.id]);
+        }
+        await txn.insert('audit_logs', {
+          'actor_name': actor.name,
+          'actor_role': actor.role.label,
+          'action': 'CLOUD_SYNC',
+          'details': 'An tura bayanai ${pending.length} zuwa Cloud Sync',
+          'created_at': _now(),
+        });
+      });
+      return pending.length;
+    } finally {
+      client.close();
+    }
+  }
+
+  // --- BACKUP & RESTORE ---
+  static const _backupTables = [
+    'staff_users',
+    'products',
+    'customers',
+    'suppliers',
+    'sales',
+    'sale_items',
+    'debt_payments',
+    'purchase_orders',
+    'purchase_order_items',
+    'expenses',
+    'audit_logs',
+    'sync_outbox',
+    'app_settings',
+  ];
+
+  Future<String> exportBackupJson() async {
+    final db = await database;
+    final data = <String, dynamic>{
+      'app': 'AMANA_BUSINESS_MANAGER',
+      'version': 1,
+      'exported_at': _now(),
+    };
+    for (final table in _backupTables) {
+      data[table] = await db.query(table);
+    }
+    return jsonEncode(data);
+  }
+
+  Future<File> saveLocalBackupFile() async {
+    final jsonStr = await exportBackupJson();
+    final dir = await getApplicationDocumentsDirectory();
+    final backupsDir = Directory(p.join(dir.path, 'amana_backups'));
+    if (!await backupsDir.exists()) {
+      await backupsDir.create(recursive: true);
+    }
+    final stamp = DateTime.now()
+        .toIso8601String()
+        .replaceAll(':', '-')
+        .substring(0, 19);
+    final file = File(p.join(backupsDir.path, 'amana_backup_$stamp.json'));
+    return file.writeAsString(jsonStr);
+  }
+
+  Future<List<File>> listLocalBackups() async {
+    final dir = await getApplicationDocumentsDirectory();
+    final backupsDir = Directory(p.join(dir.path, 'amana_backups'));
+    if (!await backupsDir.exists()) return [];
+    final files = backupsDir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.json'))
+        .toList();
+    files.sort((a, b) => b.path.compareTo(a.path));
+    return files;
+  }
+
+  Future<void> restoreBackupJson(String jsonStr) async {
+    final decoded = jsonDecode(jsonStr);
+    if (decoded is! Map<String, dynamic> ||
+        decoded['app'] != 'AMANA_BUSINESS_MANAGER') {
+      throw Exception('Wannan ba sahihin fayil ɗin Backup na AMANA ba ne!');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      for (final table in _backupTables) {
+        await txn.delete(table);
+        final rows = decoded[table];
+        if (rows is List) {
+          for (final r in rows) {
+            if (r is Map<String, dynamic>) {
+              await txn.insert(table, r);
+            }
+          }
+        }
+      }
+    });
+  }
+}
